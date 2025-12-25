@@ -227,20 +227,34 @@ export async function handleWebhook(req: Request, res: Response) {
     const whatsappMessageId = message.id || '';
     
     // Save the inbound message with actual button text and media info (with deduplication)
-    const savedMessage = await saveInboundMessage(from, messageText || buttonPayload, messageType, buttonPayload, mediaUrl, whatsappMessageId);
+    const saveResult = await saveInboundMessage(from, messageText || buttonPayload, messageType, buttonPayload, mediaUrl, whatsappMessageId);
     
     // If message was a duplicate, skip AI processing
-    if (!savedMessage) {
+    if (saveResult.isDuplicate) {
       console.log(`[Webhook] Duplicate message detected (${whatsappMessageId}), skipping AI processing`);
       return res.sendStatus(200);
     }
+    
+    // If we couldn't create a contact at all, we can't proceed
+    if (!saveResult.contact) {
+      console.error(`[Webhook] Failed to create/find contact for ${from}, cannot proceed with AI processing`);
+      return res.sendStatus(200);
+    }
+    
+    // Log if message save failed but we have contact (AI processing will continue)
+    if (saveResult.error) {
+      console.warn(`[Webhook] Message save failed (${saveResult.error}), but continuing with AI processing for ${from}`);
+    }
+    
+    const savedContact = saveResult.contact;
+    console.log(`[Webhook] Processing message from ${from}, contact: ${savedContact.id}, hasMessage: ${!!saveResult.message}`);
 
     // Classify contact interest level based on message content
-    if (savedMessage && savedMessage.contactId && (messageText || buttonPayload)) {
+    if (savedContact && savedContact.id && (messageText || buttonPayload)) {
       try {
         const classificationResult = await interestClassificationService.classifyAndUpdateContact(
           messageText || buttonPayload,
-          savedMessage.contactId,
+          savedContact.id,
           from,
           resolvedUserId || 'system'
         );
@@ -461,42 +475,21 @@ async function findLeadByPhone(phone: string) {
   });
 }
 
-async function saveInboundMessage(from: string, content: string, type: string, buttonPayload?: string, mediaUrl?: string, whatsappMessageId?: string): Promise<any | null> {
+interface SaveInboundResult {
+  message: any | null;
+  contact: any | null;
+  isDuplicate: boolean;
+  error?: string;
+}
+
+async function saveInboundMessage(from: string, content: string, type: string, buttonPayload?: string, mediaUrl?: string, whatsappMessageId?: string): Promise<SaveInboundResult> {
+  const normalizedPhone = from.replace(/\D/g, '');
+  
+  // First, ensure we have a contact - this is critical for AI processing
+  let contact: any = null;
   try {
-    const normalizedPhone = from.replace(/\D/g, '');
-    
-    // Check for duplicate message using WhatsApp message ID
-    if (whatsappMessageId) {
-      const existingMessages = await storage.getMessages();
-      const isDuplicate = existingMessages.some(m => 
-        m.direction === 'inbound' && 
-        (m as any).whatsappMessageId === whatsappMessageId
-      );
-      if (isDuplicate) {
-        console.log(`[Webhook] Skipping duplicate message: ${whatsappMessageId}`);
-        return null;
-      }
-    }
-    
-    // Mark broadcast logs as replied when we receive a message from this phone
-    try {
-      const repliedCount = await broadcastService.markBroadcastLogAsReplied(from);
-      if (repliedCount > 0) {
-        console.log(`[Webhook] Marked ${repliedCount} broadcast logs as replied for ${from}`);
-      }
-    } catch (err) {
-      console.error('[Webhook] Error marking broadcast as replied:', err);
-    }
-    
-    // Mark campaign contacts as replied
-    try {
-      await campaignService.markCampaignContactAsReplied(from, content);
-    } catch (err) {
-      console.error('[Webhook] Error marking campaign as replied:', err);
-    }
-    
     const contacts = await storage.getContacts();
-    let contact = contacts.find(c => {
+    contact = contacts.find(c => {
       const contactPhone = (c.phone || '').replace(/\D/g, '');
       return contactPhone.includes(normalizedPhone) || normalizedPhone.includes(contactPhone);
     });
@@ -510,8 +503,48 @@ async function saveInboundMessage(from: string, content: string, type: string, b
         tags: ['WhatsApp'],
         notes: 'Auto-created from WhatsApp message',
       });
-      console.log('Created new contact:', contact.id);
+      console.log('[Webhook] Created new contact:', contact.id, 'phone:', from);
     }
+  } catch (contactError) {
+    console.error('[Webhook] Error finding/creating contact:', contactError);
+    return { message: null, contact: null, isDuplicate: false, error: 'Failed to create contact' };
+  }
+
+  // Check for duplicate message using WhatsApp message ID
+  if (whatsappMessageId) {
+    try {
+      const existingMessages = await storage.getMessages();
+      const isDuplicate = existingMessages.some(m => 
+        m.direction === 'inbound' && 
+        (m as any).whatsappMessageId === whatsappMessageId
+      );
+      if (isDuplicate) {
+        console.log(`[Webhook] Skipping duplicate message: ${whatsappMessageId}`);
+        return { message: null, contact, isDuplicate: true };
+      }
+    } catch (dupCheckError) {
+      console.error('[Webhook] Error checking duplicates, continuing anyway:', dupCheckError);
+    }
+  }
+  
+  // Mark broadcast logs as replied when we receive a message from this phone
+  try {
+    const repliedCount = await broadcastService.markBroadcastLogAsReplied(from);
+    if (repliedCount > 0) {
+      console.log(`[Webhook] Marked ${repliedCount} broadcast logs as replied for ${from}`);
+    }
+  } catch (err) {
+    console.error('[Webhook] Error marking broadcast as replied:', err);
+  }
+  
+  // Mark campaign contacts as replied
+  try {
+    await campaignService.markCampaignContactAsReplied(from, content);
+  } catch (err) {
+    console.error('[Webhook] Error marking campaign as replied:', err);
+  }
+
+  try {
 
     // Format message content based on type
     let displayContent = content;
@@ -583,11 +616,12 @@ async function saveInboundMessage(from: string, content: string, type: string, b
       console.error('Error tracking AI qualification:', analyticsError);
     }
     
-    return message;
+    return { message, contact, isDuplicate: false };
 
   } catch (error) {
     console.error('Error saving inbound message:', error);
-    return null;
+    // Still return the contact so AI processing can continue
+    return { message: null, contact, isDuplicate: false, error: 'Failed to save message' };
   }
 }
 
